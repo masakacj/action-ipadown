@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   metadata:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 6
     steps:
       - name: Check public iPhone storefronts and fingerprint ordered cards
