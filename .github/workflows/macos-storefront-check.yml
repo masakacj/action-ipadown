@@ -1,0 +1,189 @@
+name: macOS App Store web check
+run-name: 'macOS ${{ inputs.cpu }} · public storefront check'
+on:
+  workflow_dispatch:
+    inputs:
+      cpu:
+        description: macOS 26 runner architecture
+        required: true
+        type: choice
+        options:
+          - Intel
+          - ARM64
+        default: Intel
+      check_pages:
+        description: Test public Games and Today pages after startup
+        type: boolean
+        default: true
+
+permissions: {}
+concurrency:
+  group: macos-storefront-check
+  cancel-in-progress: false
+
+jobs:
+  storefront:
+    runs-on: ${{ inputs.cpu == 'Intel' && 'macos-26-intel' || 'macos-26' }}
+    timeout-minutes: 7
+    steps:
+      - name: Verify macOS runner
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -s)" = Darwin
+          {
+            echo "### macOS $(sw_vers -productVersion) / $(uname -m)"
+            echo "Runner started at $(date -u +%FT%TZ)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify public storefronts and record card fingerprints
+        if: inputs.check_pages
+        shell: bash
+        run: |
+          python3 -B -u - <<'PY'
+          import hashlib, json, os, platform, sys, time
+          from urllib.error import HTTPError
+          from http.client import HTTPException
+          from html.parser import HTMLParser
+          from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+          from urllib.parse import urlsplit, parse_qs
+          from datetime import datetime, timezone
+
+          def stamp():
+              return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+          def key(value):
+              return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+          class Model(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.canon, self.payload = [], []
+                  self.inside = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "link" and "canonical" in a.get("rel", "").split():
+                      self.canon.append(a.get("href"))
+                  if tag == "script" and a.get("id") == "serialized-server-data":
+                      self.inside = True
+                      self.payload.append("")
+              def handle_data(self, data):
+                  if self.inside:
+                      self.payload[-1] += data
+              def handle_endtag(self, tag):
+                  if tag == "script":
+                      self.inside = False
+
+          def card(item):
+              action = item.get("clickAction") or {}
+              link = urlsplit(action.get("pageUrl") or item.get("url") or "")
+              event = parse_qs(link.query).get("eventid", [""])[0]
+              ids = []
+              def visit(node):
+                  if isinstance(node, list):
+                      for value in node:
+                          visit(value)
+                  elif isinstance(node, dict):
+                      if node.get("adamId"):
+                          ids.append(str(node["adamId"]))
+                      for k in sorted(node):
+                          if k not in ("impressionMetrics", "actionMetrics", "automationMetadata"):
+                              visit(node[k])
+              visit(item)
+              dest = action.get("destination") or {}
+              identity = [item.get("$kind"), link.path, event, dest.get("id"), ids]
+              labels = [item.get(k) for k in ("title", "heading", "subtitle", "caption", "accessibilityLabel")]
+              return identity, labels
+
+          def summarize(cc, page, url, body):
+              doc = Model()
+              doc.feed(body.decode("utf-8-sig"))
+              doc.close()
+              if doc.canon != [url] or len(doc.payload) != 1:
+                  raise ValueError("canonical URL or page payload mismatch")
+              entries = json.loads(doc.payload[0])["data"]
+              models = [e["data"] for e in entries if (e.get("intent") or {}).get("storefront") == cc
+                        and (e.get("data") or {}).get("shelves") and e["data"].get("canonicalURL", url) == url]
+              if len(models) != 1:
+                  raise ValueError("unexpected storefront")
+              shelves, featured, kinds, counts, signatures = [], [], [], [], []
+              for shelf in models[0]["shelves"]:
+                  kind = shelf.get("contentType")
+                  items = [card(i) for i in shelf.get("items", [])]
+                  if not items or kind in ("unifiedMessage", "action", "ribbonBar"):
+                      continue
+                  head = (shelf.get("header") or {}).get("title")
+                  data = [kind, head, items]
+                  shelves.append(data)
+                  kinds.append(kind)
+                  counts.append(len(items))
+                  signatures.append(key(data)[:16])
+                  if (page == "today" and kind == "todayCard") or (page == "games" and kind == "editorialCard" and not featured):
+                      featured.extend(items)
+              if not featured or not all(any(i[0][1:]) for i in featured):
+                  raise ValueError("no comparable editorial cards")
+              ids = [i[0] for i in featured]
+              events = [x for s in shelves for x in s[2] if x[0][0] == "AppEvent"]
+              return dict(market=cc, page=page, html=hashlib.sha256(body).hexdigest(), content=key(shelves),
+                          ordered=key(ids), labels=key(featured), size=len(ids), kinds=kinds, counts=counts,
+                          event_cards=len(events), events=key(events), event_order=key([x[0] for x in events]),
+                          shelves=signatures, cards=[key(i)[:16] for i in ids])
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def fetch(url):
+              request = Request(url, headers={"User-Agent":"Mozilla/5.0", "Accept":"text/html"})
+              with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=20) as response:
+                  if response.status != 200 or response.url != url or response.headers.get_content_type() != "text/html":
+                      raise ValueError("unexpected web response")
+                  if response.headers.get("cf-mitigated") == "challenge":
+                      raise PermissionError("verification required")
+                  body = response.read(8388609)
+              if len(body) > 8388608:
+                  raise ValueError("oversized response")
+              return body
+
+          def run():
+              print("Platform", platform.system(), platform.release(), platform.machine(), sys.version.split()[0], stamp())
+              targets = [(cc, page) for cc in ("us", "jp", "kr", "tw", "gb") for page in ("games", "today")]
+              valid = 0
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("### Public iPhone web pages", file=summary)
+                  print("Games counts the first editorial carousel. Today counts all Today cards.", file=summary)
+                  print("\n|Market|Page|Result|Cards|Events|Order fingerprint|", file=summary)
+                  print("|---|---|---|---:|---:|---|", file=summary)
+                  for index, (cc, page) in enumerate(targets):
+                      if index:
+                          time.sleep(2)
+                      start = stamp()
+                      url = "https://apps.apple.com/" + cc + "/iphone/" + page
+                      stop = False
+                      try:
+                          data = summarize(cc, page, url, fetch(url))
+                      except HTTPError as exc:
+                          stop = exc.code in (401, 403, 429)
+                          result = "HTTP " + str(exc.code)
+                          if 300 <= exc.code < 400:
+                              result += " redirect rejected"
+                          exc.close()
+                      except PermissionError:
+                          result, stop = "verification required", True
+                      except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+                          result = type(exc).__name__
+                      else:
+                          valid += 1
+                          print("ROW", json.dumps(dict(data, start=start, end=stamp()), separators=(",", ":")))
+                          print(f"|{cc.upper()}|{page}|verified|{data['size']}|{data['event_cards']}|{data['ordered'][:16]}|", file=summary)
+                          continue
+                      print("SKIP", cc, page, start, result)
+                      print(f"|{cc.upper()}|{page}|{result}|—|—|—|", file=summary)
+                      if stop:
+                          break
+                  print(f"\nVerified {valid}/{len(targets)} pages.", file=summary)
+              if valid != len(targets):
+                  raise SystemExit("Incomplete storefront sample. See the job summary.")
+
+          if __name__ == "__main__":
+              run()
+          PY
