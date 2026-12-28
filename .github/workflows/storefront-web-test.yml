@@ -1,0 +1,129 @@
+name: Test App Store web metadata on macOS
+on:
+  push:
+    branches: ['test/storefront-web-20261228']
+    paths: ['.github/workflows/storefront-web-test.yml']
+permissions: {}
+jobs:
+  metadata:
+    runs-on: macos-15
+    timeout-minutes: 6
+    steps:
+      - name: Check public iPhone storefronts and fingerprint ordered cards
+        shell: bash
+        run: |
+          python3 -B -u - <<'PY'
+          import hashlib, json, platform, time, sys
+          from html.parser import HTMLParser
+          from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+          from urllib.parse import urlsplit, parse_qs
+          from datetime import datetime, timezone
+
+          def stamp():
+              return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+          def key(value):
+              return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+          class Model(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.canon, self.payload = [], []
+                  self.inside = False
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "link" and "canonical" in a.get("rel", "").split():
+                      self.canon.append(a.get("href"))
+                  if tag == "script" and a.get("id") == "serialized-server-data":
+                      self.inside = True
+                      self.payload.append("")
+              def handle_data(self, data):
+                  if self.inside:
+                      self.payload[-1] += data
+              def handle_endtag(self, tag):
+                  if tag == "script":
+                      self.inside = False
+
+          def card(item):
+              action = item.get("clickAction") or {}
+              link = urlsplit(action.get("pageUrl") or item.get("url") or "")
+              event = parse_qs(link.query).get("eventid", [""])[0]
+              ids = []
+              def visit(node):
+                  if isinstance(node, list):
+                      for value in node:
+                          visit(value)
+                  elif isinstance(node, dict):
+                      if node.get("adamId"):
+                          ids.append(str(node["adamId"]))
+                      for k in sorted(node):
+                          if k not in ("impressionMetrics", "actionMetrics", "automationMetadata"):
+                              visit(node[k])
+              visit(item)
+              dest = action.get("destination") or {}
+              identity = [item.get("$kind"), link.path, event, dest.get("id"), ids]
+              labels = [item.get(k) for k in ("title", "heading", "subtitle", "caption", "accessibilityLabel")]
+              return identity, labels
+
+          def summarize(cc, page, url, body):
+              doc = Model()
+              doc.feed(body.decode("utf-8-sig"))
+              doc.close()
+              if doc.canon != [url] or len(doc.payload) != 1:
+                  raise ValueError("canonical URL or page payload mismatch")
+              entries = json.loads(doc.payload[0])["data"]
+              models = [e["data"] for e in entries if (e.get("intent") or {}).get("storefront") == cc
+                        and (e.get("data") or {}).get("shelves") and e["data"].get("canonicalURL", url) == url]
+              if len(models) != 1:
+                  raise ValueError("unexpected storefront")
+              shelves, featured, kinds, counts, signatures = [], [], [], [], []
+              for shelf in models[0]["shelves"]:
+                  kind = shelf.get("contentType")
+                  items = [card(i) for i in shelf.get("items", [])]
+                  if not items or kind in ("unifiedMessage", "action", "ribbonBar"):
+                      continue
+                  head = (shelf.get("header") or {}).get("title")
+                  data = [kind, head, items]
+                  shelves.append(data)
+                  kinds.append(kind)
+                  counts.append(len(items))
+                  signatures.append(key(data)[:16])
+                  if (page == "today" and kind == "todayCard") or (page == "games" and kind == "editorialCard" and not featured):
+                      featured.extend(items)
+              if not featured or not all(any(i[0][1:]) for i in featured):
+                  raise ValueError("no comparable editorial cards")
+              ids = [i[0] for i in featured]
+              events = [x for s in shelves for x in s[2] if x[0][0] == "AppEvent"]
+              return dict(market=cc, page=page, html=hashlib.sha256(body).hexdigest(), content=key(shelves),
+                          ordered=key(ids), labels=key(featured), size=len(ids), kinds=kinds, counts=counts,
+                          event_cards=len(events), events=key(events), event_order=key([x[0] for x in events]),
+                          shelves=signatures, cards=[key(i)[:16] for i in ids])
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  raise ValueError("unexpected redirect")
+
+          def fetch(cc, page, url):
+              request = Request(url, headers={"User-Agent":"Mozilla/5.0", "Accept":"text/html"})
+              with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=20) as response:
+                  if response.status != 200 or response.url != url or response.headers.get_content_type() != "text/html":
+                      raise ValueError("unexpected web response")
+                  body = response.read(8388609)
+              if len(body) > 8388608:
+                  raise ValueError("oversized response")
+              return body
+
+          def run(reader):
+              print("Platform", platform.system(), platform.release(), platform.machine(), sys.version.split()[0], stamp(), flush=True)
+              for pos, cc in enumerate(("us","jp","kr","tw","gb")):
+                  for page in ("games","today"):
+                      if pos or page == "today":
+                          time.sleep(2)
+                      url = "https://apps.apple.com/" + cc + "/iphone/" + page
+                      start = stamp()
+                      body = reader(cc, page, url)
+                      data = summarize(cc, page, url, body)
+                      print("ROW", json.dumps(dict(data, start=start, end=stamp()), separators=(",", ":")), flush=True)
+
+          run(fetch)
+          PY
